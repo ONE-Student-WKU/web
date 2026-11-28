@@ -6,15 +6,13 @@ const fs = require('fs');
 const pool = require('../db');
 const embeddingClient = require('../services/embeddingClient');
 
-/**
- * server/scripts/seedRegulations.js
- * db/regulations/*.md(정리 문서)와 db/regulations/_source/*.txt(학칙 원문)를
- * 청크로 분할해 임베딩(Voyage AI)을 생성하고 regulation_documents/regulation_chunks에 저장한다.
- * 근거: db/schema.sql 7번 섹션 (하이브리드 소스 전략 / 청크 분할 기준)
- *
- * 임베딩 API 호출에 비용이 들기 때문에, 이미 임베딩된 문서(title+source_type 동일)는
- * 기본적으로 건너뛴다. 원문이 바뀌어 재임베딩이 필요하면 --force로 실행.
- */
+// server/scripts/seedRegulations.js
+// 규정 문서를 챗봇이 찾을 수 있게 DB에 다시 넣는 시드 스크립트(재시딩의 규정 임베딩 단계)
+//   - 정리 문서(db/regulations/<분류>/*.md)는 소제목마다, 학칙 원문(_source/*.txt)은 조마다 조각(청크)으로 자른다
+//   - 조각을 6,000자씩 묶어 Voyage AI에서 임베딩(뜻을 숫자 배열로 바꾼 것)을 받는다
+//   - 문서마다 한 트랜잭션으로 옛 문서를 지우고 새 문서와 조각을 저장한다(regulation_documents / regulation_chunks)
+// 이미 있는 문서(제목 + source_type이 같음)는 건너뛴다
+//   - 임베딩에 비용이 들어서다. 내용이 바뀐 문서를 다시 넣으려면 --force로 실행한다(운영 재시딩은 --force)
 
 const REGULATIONS_ROOT = path.resolve(__dirname, '..', '..', 'db', 'regulations');
 const SOURCE_DIR = path.join(REGULATIONS_ROOT, '_source');
@@ -57,7 +55,12 @@ function listCuratedFiles() {
   return files;
 }
 
-// 정리 문서: "###"(또는 "##") 소제목 단위로 결정론적 분할. H1 제목은 문서 제목으로만 쓰고 청크에서 제외.
+// 정리 문서(.md)를 소제목(## · ###)마다 자른다
+//   - matchAll로 경계 줄의 위치(index)를 찾고, 경계부터 다음 경계 직전까지 slice한다
+//   - # 제목 줄은 조각에 넣지 않고 문서 제목으로만 쓴다
+//   - 첫 소제목 앞 글(머리말)도 조각 하나가 된다
+//   - 글자 수로 자르지 않는다: 조문이 중간에 끊기지 않게 문서에 이미 있는 구조로 자른다(같은 파일이면 늘 같은 조각)
+//   - 제목 줄을 지우는 정규식은 LF 줄바꿈에서만 맞는다(Windows CRLF 파일로 로컬 시드를 돌리면 첫 조각에 제목이 남는다)
 function chunkCuratedMarkdown(content) {
   const titleMatch = content.match(/^#\s+(.+)$/m);
   const title = titleMatch ? titleMatch[1].trim() : null;
@@ -85,9 +88,9 @@ function chunkCuratedMarkdown(content) {
   return { title, sourceUrl: sourceUrlMatch ? sourceUrlMatch[1] : null, chunks };
 }
 
-// 원문: "제N조(...)" 패턴 기준 조 단위로 분할. 첫 조 이전의 장 제목/개정이력은 전문(前文) 청크로 별도 보존.
-// "【별표 N】"도 별도 경계로 잡는다 — 안 그러면 부칙 마지막 조(시행일)에 뒤따르는 별표 부속표
-// 전체(학과별 입학정원 등, 수만 자)가 조문 하나에 통째로 붙어버려 청크 하나가 지나치게 커진다.
+// 학칙 원문(.txt)을 "제N조"마다 자른다
+//   - 첫 조 앞의 장 제목 · 개정 이력은 머리말 조각 하나로 남긴다
+//   - "【별표 N】"도 경계로 잡는다: 없으면 부칙 마지막 조(시행일)에 별표 표(학과별 입학정원 등) 전체가 붙어 조각 하나가 수만 자가 된다
 function chunkVerbatimText(content) {
   const articleRe = /^(?:제\d+조(?:\([^)]*\))?|【별표\s*\d+】)/gm;
   const matches = [...content.matchAll(articleRe)];
@@ -118,11 +121,12 @@ async function findExistingDocument(title, sourceType) {
   return rows[0] || null;
 }
 
-// 결제수단 미등록 계정은 10K TPM(분당 토큰)까지만 허용되는데, 청크 많은 문서를 통째로
-// 한 요청에 넣으면 그 요청 자체가 한도를 넘어버려 재시도해도 절대 성공하지 못한다
-// (분당 한도인데 요청 하나가 이미 한도 초과라 몇 분을 기다려도 항상 초과 상태).
-// 문자 수 기준으로 안전하게 나눠 여러 요청으로 보낸다 — 한글은 토큰당 대략 1.5~2자
-// 수준이라 6000자면 넉넉히 10K 토큰 아래로 들어옴.
+// 조각을 묶음으로 나눈다(배치 처리). 묶음 하나가 Voyage 요청 한 번이다
+//   - 합계가 6,000자를 넘기 직전까지 한 묶음에 담는다
+//   - 조각마다 보내면: 분당 요청 3번(RPM, 1분에 3번) 한도에 막혀 느리다
+//   - 문서를 통째로 보내면: 요청 하나가 분당 토큰 1만 개(TPM) 한도를 넘어, 몇 분을 기다려도 성공하지 못한다
+//   - 한글은 토큰 하나에 대략 1.5~2자라 6,000자면 1만 토큰 아래로 들어온다
+//   - 두 한도는 결제수단을 등록하지 않은 Voyage 계정 기준이다
 const MAX_CHARS_PER_BATCH = 6000;
 
 function splitIntoBatches(chunks) {
@@ -131,6 +135,11 @@ function splitIntoBatches(chunks) {
   let currentLen = 0;
 
   for (const chunk of chunks) {
+
+    // 지금 묶음에 조각이 있고 이 조각을 넣으면 6,000자를 넘는다 → 지금 묶음을 닫고 새 묶음을 시작한다
+    //   - current.length > 0(가드 조건): 빈 묶음(조각이 0개인 묶음)을 닫지 않게 막는다
+    //   - 빈 입력은 Voyage가 400으로 거절해서, 빈 묶음이 생기면 그 문서 재시딩이 실패한다(2026-11-27 확인)
+    //   - 그래서 6,000자보다 큰 조각은 쪼개지지 않고 혼자 한 묶음이 된다
     if (current.length > 0 && currentLen + chunk.length > MAX_CHARS_PER_BATCH) {
       batches.push(current);
       current = [];
@@ -143,11 +152,14 @@ function splitIntoBatches(chunks) {
   return batches;
 }
 
-// 배치 시딩은 몇 분 기다려도 무방하니(챗봇 실시간 요청과 달리 사용자가 기다리는 게 아님) 기본값보다 훨씬 관대하게 재시도한다 —
-// 429는 물론, 시간 초과·연결 끊김·5xx도 재시도하고(retryTransient) 요청당 상한도 60초로 늘린다. 로컬 재시딩에서 Voyage가 23.7초 만에
-// 답해 20초 상한에 3번 연속 걸린 적이 있다(#412, 2026-10-17).
+// 시딩용 임베딩 설정: 학생이 기다리는 작업이 아니라서 챗봇보다 오래 버틴다
+//   - maxRetries 6: 기다리면 풀리는 실패(429 · 5xx · 시간 초과 · 연결 끊김)는 6번까지 다시 보낸다
+//   - timeoutMs 60000: 한 번에 60초까지 기다린다(Voyage가 23.7초 만에 답해 20초 상한에 3번 걸린 적이 있다, #412)
+//   - retryTransient: 시간 초과 · 끊김 · 5xx도 재시도한다(챗봇은 끈다)
 const SEED_EMBEDDING_OPTIONS = { maxRetries: 6, timeoutMs: 60000, retryTransient: true };
 
+// 묶음마다 Voyage에서 임베딩을 받아, 조각 순서 그대로 한 배열로 이어 붙인다
+//   - 하나라도 끝내 실패하면 오류를 던진다 → seedDocument가 DB 작업을 시작하기 전에 멈춘다
 async function embedChunks(chunks) {
   const embeddings = [];
   for (const batch of splitIntoBatches(chunks)) {
@@ -157,6 +169,10 @@ async function embedChunks(chunks) {
   return embeddings;
 }
 
+// 새 문서를 DB에 쓴다(쓰는 손): seedDocument가 빌려 준 연결(conn)로 INSERT만 한다
+//   - 문서 1행을 넣고, 그 id(insertId)로 조각 N행을 넣는다
+//   - 임베딩은 JSON 칸에 저장하고, 질문과의 비교(코사인)는 챗봇 서버에서 한다
+//   - 트랜잭션 시작 · commit · rollback · 연결 반납은 하지 않는다(seedDocument가 한다)
 async function writeDocument(conn, { title, category, sourceType, sourceUrl, effectiveDate, bookYear, chunks }, embeddings) {
   const [result] = await conn.query(
     'INSERT INTO regulation_documents (title, category, source_type, source_url, effective_date, book_year) VALUES (?, ?, ?, ?, ?, ?)',
@@ -172,12 +188,11 @@ async function writeDocument(conn, { title, category, sourceType, sourceUrl, eff
   }
 }
 
-/**
- * 문서 하나를 시딩한다. 임베딩을 전부 성공시킨 뒤에야 DB에 쓰고, --force면 옛 문서 삭제와 새 문서 저장을 한 트랜잭션으로 한다.
- * - 문서 행을 먼저 넣으면 배치 중간에 실패했을 때 청크 없는 빈 문서만 남고, 재실행 때 "이미 있음"으로 건너뛰어 영영 재시도가 안 된다.
- * - --force에서 옛 문서를 먼저 지우면 임베딩이 실패했을 때 그 문서가 검색에서 빠진 채로 남는다(운영 재시딩은 --force다). 그래서
- *   임베딩이 끝난 뒤 삭제·저장을 같이 하고, 실패하면 옛 문서가 그대로 남는다.
- */
+// 문서 하나를 반영한다(관리자): 임베딩을 다 받은 뒤, 문서 하나를 트랜잭션 하나로 바꿔 넣는다
+//   - 조각이 0개거나, 이미 있는데 --force가 아니면: 건너뛴다
+//   - 임베딩을 먼저 다 받는다: 여기서 실패하면 DB를 건드리기 전이라 옛 문서가 그대로 남고, 챗봇은 옛 문서로라도 답한다
+//   - 문서 행을 먼저 넣었다면: 실패 때 조각 없는 빈 문서만 남고, 다음 실행에서 "이미 있음"으로 건너뛰어 영영 다시 안 넣어진다
+//   - 옛 문서를 먼저 지웠다면: 실패 때 그 문서가 검색에서 빠진다(#465)
 async function seedDocument({ title, category, sourceType, sourceUrl, effectiveDate, bookYear = null, chunks }, { force = FORCE } = {}) {
   if (chunks.length === 0) {
     console.warn(`[SKIP] ${title}: 청크가 비어있음`);
@@ -192,16 +207,26 @@ async function seedDocument({ title, category, sourceType, sourceUrl, effectiveD
 
   const embeddings = await embedChunks(chunks);
 
+  // 연결 하나를 빌려 끝까지 이것만 쓴다(트랜잭션은 연결 하나에 붙는 상태)
+  //   - pool.query는 한 줄씩 바로 확정돼서, DELETE가 먼저 확정되고 INSERT가 실패하면 되돌릴 수 없다
   const conn = await pool.getConnection();
   try {
+
+    // 옛 문서 삭제와 새 문서 저장을 한 번에 한다(원자성: 다 되거나 하나도 안 되거나)
+    //   - 옛 문서 1행만 지우면 옛 조각은 ON DELETE CASCADE로 같이 지워진다
+    //   - commit 전까지는 다른 연결(챗봇)에 옛 문서가 보인다(격리성). 학생은 옛 → 새로 한 번에 바뀐 것만 본다
     await conn.beginTransaction();
-    if (existing) await conn.query('DELETE FROM regulation_documents WHERE id = ?', [existing.id]); // chunks는 CASCADE로 같이 삭제
+    if (existing) await conn.query('DELETE FROM regulation_documents WHERE id = ?', [existing.id]);
     await writeDocument(conn, { title, category, sourceType, sourceUrl, effectiveDate, bookYear, chunks }, embeddings);
     await conn.commit();
   } catch (err) {
+
+    // 중간에 실패하면 DELETE까지 없던 일로 되돌리고 오류를 위로 던진다
     await conn.rollback();
     throw err;
   } finally {
+
+    // 성공 · 실패와 상관없이 빌린 연결을 풀에 돌려준다
     conn.release();
   }
   console.log(`[OK] ${title}: ${chunks.length}개 청크`);
@@ -252,6 +277,9 @@ async function seedVerbatimDocs() {
   return total;
 }
 
+// 정리 문서 → 학칙 원문 순서로 모든 문서를 반영한다
+//   - 한 문서라도 끝내 실패하면 catch로 와서 멈춘다: 그 문서와 뒤 문서는 옛 버전으로 남는다(앞 문서는 이미 새 버전이라 버전이 섞일 수 있다)
+//   - "규정 시딩 실패:" 문구와 종료 코드 1을 GitHub Actions(scripts/ci/wait-reseed.sh)가 보고 실패로 판정한다
 async function run() {
   try {
     const curatedCount = await seedCuratedDocs();

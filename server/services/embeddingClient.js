@@ -1,38 +1,41 @@
-/**
- * server/services/embeddingClient.js
- * Voyage AI 임베딩 API 클라이언트. Claude(Anthropic)는 자체 임베딩 API가 없어
- * Anthropic이 공식 추천하는 Voyage AI를 사용한다.
- */
+// server/services/embeddingClient.js
+// Voyage AI에 글을 보내 임베딩(뜻을 숫자 배열로 바꾼 것)을 받아 오는 공용 도구
+//   - 시딩(scripts/seedRegulations.js): 규정 조각 묶음을 'document'로 보낸다. 기다려도 되니 오래 재시도한다
+//   - 챗봇(routes/chat.js): 학생 질문 하나를 'query'로 보낸다. 학생이 기다리니 빨리 포기한다
+//   - 문서 조각의 숫자 배열은 시딩 때 DB에 저장해 두고, 챗봇은 질문만 받아 비교에 쓴다(질문의 배열은 저장 안 함)
+// Claude(Anthropic)에는 임베딩 API가 없어서 Anthropic이 추천하는 Voyage AI를 쓴다
 
 const VOYAGE_API_URL = 'https://api.voyageai.com/v1/embeddings';
 const MODEL = 'voyage-3-lite';
-// 시딩 스크립트(문서 수백 개를 한 번에 처리, 몇 분 기다려도 무방)에 맞춰 잡았던 값이라,
-// 이 함수를 그대로 쓰는 챗봇 실시간 요청(server/routes/chat.js)엔 안 맞는다 — 429가 나면
-// 최악의 경우 6번 × 21초 = 126초를 사용자가 그냥 기다리게 된다. 그래서 기본값은 실시간
-// 요청 기준으로 낮게 잡고, 시딩 스크립트 쪽에서만 명시적으로 더 크게 넘긴다.
+
+// 아래 기본값은 챗봇 실시간 요청 기준이다. 시딩은 호출할 때 더 큰 값을 넘긴다
+//   - 시딩 기준(6번 × 21초)을 챗봇에 쓰면 429가 났을 때 학생이 최악 126초를 기다린다
 const DEFAULT_MAX_RETRIES = 2;
-// 개별 시도마다의 상한 — Voyage가 응답을 안 주면 이 요청이 무기한 붙잡혀 있게 되므로 둔다.
-// 429 사이의 의도된 대기(아래 delayMs)와는 별개다. 챗봇 실시간 요청 기준이고, 시딩은 더 길게 넘긴다.
+
+// 시도 한 번의 상한: Voyage가 답을 안 주면 요청이 무기한 붙잡히지 않게 끊는다
+//   - 429 뒤에 일부러 기다리는 시간(delayMs)과는 다르다
 const REQUEST_TIMEOUT_MS = 20000;
-// 일시적 실패(시간 초과·연결 끊김·5xx) 재시도 사이의 기본 대기. 시도마다 늘린다(5초, 10초, 15초…).
+
+// 일시적 실패(시간 초과 · 끊김 · 5xx) 재시도 사이의 기본 대기. 시도마다 늘린다(5초 → 10초 → 15초 …)
 const TRANSIENT_RETRY_DELAY_MS = 5000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// 응답을 받기 전에 끊긴 경우 — AbortSignal.timeout은 TimeoutError, 연결 실패는 fetch가 TypeError를 던진다.
+// 응답을 받기 전에 끊긴 실패인지 본다(기다리면 풀릴 수 있는 실패)
+//   - TimeoutError · AbortError: 시간 초과(AbortSignal.timeout)
+//   - TypeError: fetch가 연결 자체에 실패
 function isTransientFetchError(err) {
   return err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.name === 'TypeError');
 }
 
-// 결제수단 미등록 계정은 3 RPM으로 제한되는데(Voyage 정책), 시딩 스크립트가 문서 단위로
-// 연속 호출하다 보면 바로 걸린다. Retry-After 헤더가 있으면 그대로 따르고, 없으면 3 RPM
-// 주기(~20초)에 맞춘 백오프로 재시도 — 결제수단을 등록하면 자연히 재시도 없이 통과한다.
-//
-// retryTransient: 시간 초과·연결 끊김·5xx도 재시도한다. 시딩에서만 켠다 — 로컬 재시딩에서 Voyage가 23.7초 만에 답해
-// 20초 상한에 3번 연속 걸렸고, 재시도 없이 실패하면 그 문서가 갱신되지 못했다(#412, 2026-10-17). 챗봇 실시간 요청은
-// 사용자를 오래 기다리게 하지 않도록 끄고(기본값) 지금처럼 바로 실패한다.
+// Voyage에 요청을 보내고, 실패 종류에 따라 다시 보내거나 멈춘다
+//   - 시간 초과 · 연결 끊김 · 5xx: Voyage 쪽 사정. retryTransient일 때만(시딩) 점점 길게 기다렸다 재시도
+//   - 429(분당 한도 초과): Retry-After만큼, 없으면 21초(분당 3번 주기) 기다렸다 재시도. 결제수단을 등록하면 이 한도가 풀린다
+//   - 400 등: 우리 요청 내용이 틀린 것(빈 입력 등)이라 다시 보내도 같다. 바로 오류를 던진다
+//   - 재시도는 maxRetries번까지다. 넘으면 마지막 오류를 던진다
+//   - 시딩에서 재시도를 켠 이유: Voyage가 23.7초 만에 답해 20초 상한에 3번 걸렸고, 그 문서가 갱신되지 못했다(#412)
 async function requestEmbeddings(texts, inputType, { maxRetries, timeoutMs, retryTransient, transientDelayMs }) {
   for (let attempt = 0; ; attempt++) {
     let res;
@@ -78,11 +81,9 @@ async function requestEmbeddings(texts, inputType, { maxRetries, timeoutMs, retr
   }
 }
 
-// input_type: 색인할 문서 청크는 'document', 사용자 질문은 'query'로 넘기면
-// Voyage가 비대칭 임베딩으로 검색 품질을 높여준다(생략 시 대칭 임베딩).
-//
-// maxRetries: 기본값은 챗봇 실시간 요청 기준(사용자를 오래 기다리게 하지 않도록 낮게).
-// 시딩 스크립트처럼 기다려도 되는 배치 작업은 더 큰 값과 timeoutMs·retryTransient를 명시적으로 넘긴다.
+// 글 여러 개(get + Embeddings)의 임베딩을 받아, 보낸 순서 그대로의 숫자 배열 목록으로 돌려준다
+//   - inputType: 문서 조각은 'document', 학생 질문은 'query'(Voyage가 비대칭 임베딩으로 검색을 더 정확하게 한다)
+//   - 옵션을 안 넘기면 챗봇 기준 기본값을 쓴다. 시딩은 maxRetries · timeoutMs · retryTransient를 직접 넘긴다
 async function getEmbeddings(texts, inputType, {
   maxRetries = DEFAULT_MAX_RETRIES,
   timeoutMs = REQUEST_TIMEOUT_MS,
@@ -90,9 +91,14 @@ async function getEmbeddings(texts, inputType, {
   transientDelayMs = TRANSIENT_RETRY_DELAY_MS,
 } = {}) {
   const data = await requestEmbeddings(texts, inputType, { maxRetries, timeoutMs, retryTransient, transientDelayMs });
+
+  // 앞 data는 응답 JSON 전체, .data는 그 안의 결과 목록이다
+  //   - sort: index 오름차순(a - b가 음수면 a가 앞) → 보낸 조각 순서와 맞춘다. 안 맞추면 조각과 숫자 배열이 엇갈려 저장될 수 있다
+  //   - map: 원소마다 embedding(숫자 배열)만 꺼낸다
   return data.data.sort((a, b) => a.index - b.index).map((d) => d.embedding);
 }
 
+// 글 하나(get + Embedding)의 임베딩만 받는다(챗봇 질문용). getEmbeddings에 한 개짜리 목록을 넘긴다
 async function getEmbedding(text, inputType, options) {
   const [embedding] = await getEmbeddings([text], inputType, options);
   return embedding;
